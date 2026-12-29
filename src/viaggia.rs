@@ -174,7 +174,8 @@ pub fn from_board(t: &Trip,s: &Stop,key: &TrainKey,row: &Train,arrivals: bool,no
     let delay = row.delay.filter(|_| row.not_departed != Some(true) && unix(row.detail_observed.or(row.observed)).is_some_and(|v| v<=now && v>=now-1800));
     if arrivals { u.arrival=event(key.day,s.arr,None,delay,now); }
     else { u.departure=event(key.day,s.dep,None,delay,now); }
-    let platforms=platform(s,if arrivals { &[&row.arr_platform,&row.scheduled_arr_platform] } else { &[&row.dep_platform,&row.scheduled_dep_platform] }).into_iter().collect();
+    let values=if arrivals { [&row.arr_platform,&row.scheduled_arr_platform] } else { [&row.dep_platform,&row.scheduled_dep_platform] };
+    let platforms=platform(s,&values).into_iter().collect();
     let updates=if u.arrival.is_some() || u.departure.is_some(){vec![u]}else{vec![]};
     record(t,key,row,now,updates,platforms,false)
 }
