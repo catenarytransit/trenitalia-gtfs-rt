@@ -356,7 +356,7 @@ mod platform_tests {
             Record {
                 entity: None, // Platform-only observations must survive.
                 platforms: vec![Platform {
-                    stop_id: "Roma".into(), sequence: 2, platform: platform.into(),
+                    stop_id: "Roma".into(), sequence: 2,
                     scheduled_platform: Some("1".into()), effective_platform: Some(platform.into()),
                 }],
                 fetched: now,
@@ -394,8 +394,8 @@ mod platform_tests {
         let state = shared.read().unwrap();
         let data = serde_json::to_value(platform_snapshot(&state, now, TTL, None)).unwrap();
         assert_eq!(data, json!({
-            "20261228": {"ICN@799": [{"stop_id": "Roma", "sequence": 2, "platform": "4", "scheduled_platform": "1", "effective_platform": "4"}]},
-            "20261229": {"ICN@799": [{"stop_id": "Roma", "sequence": 2, "platform": "9", "scheduled_platform": "1", "effective_platform": "9"}]}
+            "20261228": {"ICN@799": [{"stop_id": "Roma", "sequence": 2, "scheduled_platform": "1", "effective_platform": "4"}]},
+            "20261229": {"ICN@799": [{"stop_id": "Roma", "sequence": 2, "scheduled_platform": "1", "effective_platform": "9"}]}
         }));
         drop(state);
 
@@ -405,7 +405,7 @@ mod platform_tests {
         install(&shared, viaggia::instance(&trip, &previous), record, TTL);
         let state = shared.read().unwrap();
         let data = serde_json::to_value(platform_snapshot(&state, now, TTL, None)).unwrap();
-        assert_eq!(data, json!({"20261229": {"ICN@799": [{"stop_id": "Roma", "sequence": 2, "platform": "9", "scheduled_platform": "1", "effective_platform": "9"}]}}));
+        assert_eq!(data, json!({"20261229": {"ICN@799": [{"stop_id": "Roma", "sequence": 2, "scheduled_platform": "1", "effective_platform": "9"}]}}));
     }
 
     #[tokio::test]
@@ -439,15 +439,15 @@ mod platform_tests {
         assert_eq!(response.status(), StatusCode::OK);
         let data: Value = serde_json::from_slice(response.body()).unwrap();
         assert_eq!(data, json!({
-            "20261228": {"night": [{"stop_id":"Roma","sequence":2,"platform":"4", "scheduled_platform": "1", "effective_platform": "4"}]},
-            "20261229": {"night": [{"stop_id":"Roma","sequence":2,"platform":"9", "scheduled_platform": "1", "effective_platform": "9"}]},
-            "20261230": {"night": [{"stop_id":"Roma","sequence":2,"platform":"2", "scheduled_platform": "1", "effective_platform": "2"}]}
+            "20261228": {"night": [{"stop_id":"Roma","sequence":2,"scheduled_platform": "1", "effective_platform": "4"}]},
+            "20261229": {"night": [{"stop_id":"Roma","sequence":2,"scheduled_platform": "1", "effective_platform": "9"}]},
+            "20261230": {"night": [{"stop_id":"Roma","sequence":2,"scheduled_platform": "1", "effective_platform": "2"}]}
         }));
 
         let response = warp::test::request().path("/platforms?start_date=20261229").reply(&route).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(serde_json::from_slice::<Value>(response.body()).unwrap(),
-            json!({"20261229": {"night": [{"stop_id":"Roma","sequence":2,"platform":"9", "scheduled_platform": "1", "effective_platform": "9"}]}}));
+            json!({"20261229": {"night": [{"stop_id":"Roma","sequence":2,"scheduled_platform": "1", "effective_platform": "9"}]}}));
         let response = warp::test::request().path("/platforms?start_date=20270101").reply(&route).await;
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(serde_json::from_slice::<Value>(response.body()).unwrap(), json!({}));
