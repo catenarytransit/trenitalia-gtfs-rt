@@ -43,16 +43,34 @@ Or:
 {
   "20261228": {
     "example_trip": [
-      {"stop_id": "S08406", "sequence": 2, "platform": "4"}
+      {"stop_id": "S08406", "sequence": 2, "platform": "4", "scheduled_platform": "4", "effective_platform": null}
     ]
   },
   "20261229": {
     "example_trip": [
-      {"stop_id": "S08406", "sequence": 2, "platform": "9"}
+      {"stop_id": "S08406", "sequence": 2, "platform": "9", "scheduled_platform": "4", "effective_platform": "9"}
     ]
   }
 }
 ```
+
+Each platform record includes:
+- `scheduled_platform`: the programmed assignment reported by Viaggiatreno, or
+  `null` if unavailable.
+- `effective_platform`: the actual/effective assignment reported by Viaggiatreno,
+  or `null` if unavailable.
+- `platform`: the display value (effective if available, otherwise scheduled),
+  retained for existing consumers.
+
+A confirmed change is represented by two non-null, unequal assignments; a
+missing effective value does not establish that the platform is unchanged.
+For example, scheduled "4" and effective "9" communicate a change from
+platform 4 to platform 9. Both values correspond to the same arrival or
+departure event, never a comparison between different events. The detail
+feed prefers effective departure, effective arrival, scheduled departure,
+then scheduled arrival. A board uses the corresponding arrival or departure
+pair. These are the upstream-reported assignments, not a history of successive
+effective platforms. Blank or placeholder values are treated as unknown.
 
 The service date is the originating scheduled GTFS service day in Europe/Rome
 and matches GTFS-RT `TripDescriptor.start_date`; it is not the calendar date
@@ -119,7 +137,8 @@ and the permitted request rate.
   future stop predictions, never treated as an actual past arrival. Null delay
   is not zero. Full cancellations and skipped scheduled stops are explicit
   GTFS-RT relationships; unknown trips and unscheduled calls are omitted.
-- Platforms prefer effective over scheduled platform descriptions. Platform
+- Platforms preserve both scheduled and effective platform descriptions, and
+  prefer effective values for the display platform. Platform
   only data remains separate from trip updates. The service does not fabricate
   GPS positions, vehicle formations, or network-wide alerts.
 - Cached observations expire; static reload invalidates old records so

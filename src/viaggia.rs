@@ -45,7 +45,14 @@ pub struct Call {
     #[serde(rename="binarioProgrammatoArrivoDescrizione")] pub scheduled_arr_platform: Option<String>,
 }
 #[derive(Clone, Debug, Serialize)]
-pub struct Platform { pub stop_id: String, pub sequence: u32, pub platform: String }
+pub struct Platform {
+    pub stop_id: String,
+    pub sequence: u32,
+    /// Display platform: effective assignment, falling back to scheduled.
+    pub platform: String,
+    pub scheduled_platform: Option<String>,
+    pub effective_platform: Option<String>,
+}
 #[derive(Clone)]
 pub struct Record {
     pub entity: Option<FeedEntity>,
@@ -123,10 +130,39 @@ pub fn match_detail<'a>(schedule: &'a Schedule, key: &TrainKey, train: &Train) -
     let (best,t) = *hits.first()?;
     if hits.get(1).is_some_and(|(count,_)| *count == best) { None } else { Some(t) }
 }
-fn platform(s: &Stop, values: &[&Option<String>]) -> Option<Platform> {
-    let p = values.iter().filter_map(|v| v.as_deref()).map(str::trim)
-        .find(|p| !p.is_empty() && *p != "--" && *p != "-")?;
-    Some(Platform { stop_id:s.id.clone(), sequence:s.sequence, platform:p.to_owned() })
+fn clean_platform(value: &Option<String>) -> Option<&str> {
+    value.as_deref().map(str::trim)
+        .filter(|p| !p.is_empty() && *p != "--" && *p != "-")
+}
+
+// Keep the planned and effective assignments for the same event together.
+// Missing upstream data must not be presented as a confirmed platform change.
+fn platform(s: &Stop, scheduled: &Option<String>, effective: &Option<String>) -> Option<Platform> {
+    let scheduled = clean_platform(scheduled);
+    let effective = clean_platform(effective);
+    let display = effective.or(scheduled)?;
+    Some(Platform {
+        stop_id: s.id.clone(),
+        sequence: s.sequence,
+        platform: display.to_owned(),
+        scheduled_platform: scheduled.map(str::to_owned),
+        effective_platform: effective.map(str::to_owned),
+    })
+}
+
+fn detail_platform(s: &Stop, call: &Call) -> Option<Platform> {
+    let departure = platform(s, &call.scheduled_dep_platform, &call.dep_platform);
+    let arrival = platform(s, &call.scheduled_arr_platform, &call.arr_platform);
+    // Preserve the display precedence: effective departure, effective arrival,
+    // scheduled departure, then scheduled arrival. Never pair planned
+    // departure with effective arrival (or vice versa).
+    if departure.as_ref().is_some_and(|p| p.effective_platform.is_some()) {
+        departure
+    } else if arrival.as_ref().is_some_and(|p| p.effective_platform.is_some()) {
+        arrival
+    } else {
+        departure.or(arrival)
+    }
 }
 fn event(day: NaiveDate, planned: Option<i64>, actual: Option<i64>, delay: Option<i32>, now: i64) -> Option<StopTimeEvent> {
     let scheduled = epoch(day,planned?);
@@ -178,7 +214,7 @@ pub fn from_detail(t: &Trip,key: &TrainKey,row: &Train, now: i64) -> Record {
         }
         if u.arrival.is_some() || u.departure.is_some() || u.schedule_relationship.is_some() { updates.insert(s.sequence,u); }
         if c.kind != Some(3) && c.kind != Some(2) {
-            if let Some(p)=platform(s,&[&c.dep_platform,&c.arr_platform,&c.scheduled_dep_platform,&c.scheduled_arr_platform]) { platforms.push(p); }
+            if let Some(p)=detail_platform(s,c) { platforms.push(p); }
         }
     }
     record(t,key,row,now,updates.into_values().collect(),platforms,true)
@@ -188,8 +224,12 @@ pub fn from_board(t: &Trip,s: &Stop,key: &TrainKey,row: &Train,arrivals: bool,no
     let delay = row.delay.filter(|_| row.not_departed != Some(true) && unix(row.detail_observed.or(row.observed)).is_some_and(|v| v<=now && v>=now-1800));
     if arrivals { u.arrival=event(key.day,s.arr,None,delay,now); }
     else { u.departure=event(key.day,s.dep,None,delay,now); }
-    let values=if arrivals { [&row.arr_platform,&row.scheduled_arr_platform] } else { [&row.dep_platform,&row.scheduled_dep_platform] };
-    let platforms=platform(s,&values).into_iter().collect();
+    let (scheduled, effective) = if arrivals {
+        (&row.scheduled_arr_platform, &row.arr_platform)
+    } else {
+        (&row.scheduled_dep_platform, &row.dep_platform)
+    };
+    let platforms = platform(s, scheduled, effective).into_iter().collect();
     let updates=if u.arrival.is_some() || u.departure.is_some(){vec![u]}else{vec![]};
     record(t,key,row,now,updates,platforms,false)
 }
@@ -233,6 +273,9 @@ mod tests {
         assert_eq!(t.id,"night"); assert_eq!(stop.sequence,2);
         let now=1798523023;
         let r=from_board(t,stop,&key,row,false,now);
+        assert_eq!(r.platforms[0].platform, "1");
+        assert_eq!(r.platforms[0].scheduled_platform.as_deref(), Some("1"));
+        assert_eq!(r.platforms[0].effective_platform, None);
         let entity=r.entity.unwrap();assert_eq!(entity.id,"night@20261228");
         let update=entity.trip_update.unwrap();
         assert_eq!(update.trip.start_date.as_deref(),Some("20261228"));
@@ -265,6 +308,96 @@ mod tests {
         assert_eq!(update.trip.schedule_relationship,Some(ScheduleRelationship::Canceled as i32));
         assert!(update.stop_time_update.is_empty());
     }
+    #[test]
+    fn board_platform_pairs_are_event_specific() {
+        let s = fixture(false);
+        let trip = &s.trips[0];
+        let stop = &trip.stops[1];
+        let key = TrainKey { origin: "S00219".into(), number: 799, day: NaiveDate::from_ymd_opt(2026, 12, 28).unwrap() };
+        let now = epoch(key.day, 29 * 3600);
+        let row: Train = serde_json::from_str(r#"{
+            "binarioProgrammatoPartenzaDescrizione": " 4 ",
+            "binarioEffettivoPartenzaDescrizione": " 9 ",
+            "binarioProgrammatoArrivoDescrizione": "2",
+            "binarioEffettivoArrivoDescrizione": "3"
+        }"#).unwrap();
+        for (arrivals, scheduled, effective) in [(false, "4", "9"), (true, "2", "3")] {
+            let record = from_board(trip, stop, &key, &row, arrivals, now);
+            let p = &record.platforms[0];
+            assert_eq!(p.platform, effective);
+            assert_eq!(p.scheduled_platform.as_deref(), Some(scheduled));
+            assert_eq!(p.effective_platform.as_deref(), Some(effective));
+            assert!(record.entity.is_none());
+        }
+    }
+
+    #[test]
+    fn detail_platform_pairs_do_not_mix_arrival_and_departure() {
+        let s = fixture(false);
+        let trip = &s.trips[0];
+        let stop = &trip.stops[1];
+        let key = TrainKey { origin: "S00219".into(), number: 799, day: NaiveDate::from_ymd_opt(2026, 12, 28).unwrap() };
+        let now = epoch(key.day, 29 * 3600);
+        let mut call: Call = serde_json::from_str(r#"{
+            "id": "S08406",
+            "binarioProgrammatoPartenzaDescrizione": "4",
+            "binarioEffettivoPartenzaDescrizione": "--",
+            "binarioProgrammatoArrivoDescrizione": "2",
+            "binarioEffettivoArrivoDescrizione": "3"
+        }"#).unwrap();
+        call.scheduled_arr = Some(epoch(key.day, stop.arr.unwrap()) * 1000);
+        call.scheduled_dep = Some(epoch(key.day, stop.dep.unwrap()) * 1000);
+        let row = Train { stops: Some(vec![call]), ..Default::default() };
+        let record = from_detail(trip, &key, &row, now);
+        let p = &record.platforms[0];
+        assert_eq!(p.platform, "3");
+        assert_eq!(p.scheduled_platform.as_deref(), Some("2"));
+        assert_eq!(p.effective_platform.as_deref(), Some("3"));
+
+        let mut call = row.stops.unwrap().pop().unwrap();
+        call.dep_platform = Some("9".into());
+        let p = detail_platform(stop, &call).unwrap();
+        assert_eq!(p.platform, "9");
+        assert_eq!(p.scheduled_platform.as_deref(), Some("4"));
+        assert_eq!(p.effective_platform.as_deref(), Some("9"));
+
+        // No scheduled arrival: do not substitute planned departure.
+        call.dep_platform = None;
+        call.scheduled_arr_platform = Some("-".into());
+        let p = detail_platform(stop, &call).unwrap();
+        assert_eq!(p.platform, "3");
+        assert_eq!(p.scheduled_platform, None);
+        assert_eq!(p.effective_platform.as_deref(), Some("3"));
+    }
+
+    #[test]
+    fn platform_missing_values_and_unchanged_assignment() {
+        let s = fixture(false);
+        let stop = &s.trips[0].stops[1];
+        for unavailable in [None, Some("".into()), Some(" ".into()), Some("-".into()), Some("--".into())] {
+            assert!(platform(stop, &unavailable, &unavailable).is_none());
+            let p = platform(stop, &Some("4".into()), &unavailable).unwrap();
+            assert_eq!(p.platform, "4");
+            assert_eq!(p.scheduled_platform.as_deref(), Some("4"));
+            assert_eq!(p.effective_platform, None);
+            let p = platform(stop, &unavailable, &Some("7".into())).unwrap();
+            assert_eq!(p.platform, "7");
+            assert_eq!(p.scheduled_platform, None);
+            assert_eq!(p.effective_platform.as_deref(), Some("7"));
+        }
+        let p = platform(stop, &Some("4".into()), &Some("4".into())).unwrap();
+        assert_eq!(p.scheduled_platform, p.effective_platform);
+
+        let scheduled_only = platform(stop, &Some("4".into()), &None).unwrap();
+        assert_eq!(serde_json::to_value(scheduled_only).unwrap(), serde_json::json!({
+            "stop_id": stop.id,
+            "sequence": stop.sequence,
+            "platform": "4",
+            "scheduled_platform": "4",
+            "effective_platform": null
+        }));
+    }
+
     #[test]
     fn identifiers_are_conservative() {
         assert_eq!(station_code("IT::StopPlace:railTRENITALIA:830009043").as_deref(),Some("S09043"));
