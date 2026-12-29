@@ -1,0 +1,38 @@
+[
+  {
+    "numeroTreno": 799,
+    "codOrigine": "S00219",
+    "dataPartenzaTrenoAsDate": "2026-12-28",
+    "dataPartenzaTreno": 1798412400000,
+    "orarioPartenza": 1798519500000,
+    "ritardo": 76,
+    "provvedimento": 0,
+    "ultimoRilev": 1798522680000,
+    "nonPartito": false,
+    "binarioProgrammatoPartenzaDescrizione": "1"
+  },
+  {
+    "numeroTreno": 20571,
+    "codOrigine": "S08411",
+    "dataPartenzaTrenoAsDate": "2026-12-29",
+    "dataPartenzaTreno": 1798498800000,
+    "orarioPartenza": 1798522260000,
+    "ritardo": -6,
+    "provvedimento": 0,
+    "ultimoRilev": 1798522920000,
+    "nonPartito": false,
+    "binarioProgrammatoPartenzaDescrizione": "11"
+  },
+  {
+    "numeroTreno": 20200,
+    "codOrigine": "S08406",
+    "dataPartenzaTrenoAsDate": "2026-12-29",
+    "dataPartenzaTreno": 1798498800000,
+    "orarioPartenza": 1798523280000,
+    "ritardo": null,
+    "provvedimento": 0,
+    "ultimoRilev": null,
+    "nonPartito": true,
+    "binarioProgrammatoPartenzaDescrizione": "14"
+  }
+]
