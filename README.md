@@ -43,12 +43,12 @@ Or:
 {
   "20261228": {
     "example_trip": [
-      {"stop_id": "S08406", "sequence": 2, "platform": "4", "scheduled_platform": "4", "effective_platform": null}
+      {"stop_id": "S08406", "sequence": 2, "scheduled_platform": "4", "effective_platform": null}
     ]
   },
   "20261229": {
     "example_trip": [
-      {"stop_id": "S08406", "sequence": 2, "platform": "9", "scheduled_platform": "4", "effective_platform": "9"}
+      {"stop_id": "S08406", "sequence": 2, "scheduled_platform": "4", "effective_platform": "9"}
     ]
   }
 }
@@ -59,8 +59,9 @@ Each platform record includes:
   `null` if unavailable.
 - `effective_platform`: the actual/effective assignment reported by Viaggiatreno,
   or `null` if unavailable.
-- `platform`: the display value (effective if available, otherwise scheduled),
-  retained for existing consumers.
+
+Consumers should display the effective assignment when available, otherwise the
+scheduled assignment. The legacy `platform` field is no longer returned.
 
 A confirmed change is represented by two non-null, unequal assignments; a
 missing effective value does not establish that the platform is unchanged.
@@ -137,8 +138,7 @@ and the permitted request rate.
   future stop predictions, never treated as an actual past arrival. Null delay
   is not zero. Full cancellations and skipped scheduled stops are explicit
   GTFS-RT relationships; unknown trips and unscheduled calls are omitted.
-- Platforms preserve both scheduled and effective platform descriptions, and
-  prefer effective values for the display platform. Platform
+- Platforms preserve both scheduled and effective platform descriptions. Platform
   only data remains separate from trip updates. The service does not fabricate
   GPS positions, vehicle formations, or network-wide alerts.
 - Cached observations expire; static reload invalidates old records so

@@ -48,8 +48,6 @@ pub struct Call {
 pub struct Platform {
     pub stop_id: String,
     pub sequence: u32,
-    /// Display platform: effective assignment, falling back to scheduled.
-    pub platform: String,
     pub scheduled_platform: Option<String>,
     pub effective_platform: Option<String>,
 }
@@ -140,11 +138,12 @@ fn clean_platform(value: &Option<String>) -> Option<&str> {
 fn platform(s: &Stop, scheduled: &Option<String>, effective: &Option<String>) -> Option<Platform> {
     let scheduled = clean_platform(scheduled);
     let effective = clean_platform(effective);
-    let display = effective.or(scheduled)?;
+    if effective.is_none() && scheduled.is_none() {
+        return None;
+    }
     Some(Platform {
         stop_id: s.id.clone(),
         sequence: s.sequence,
-        platform: display.to_owned(),
         scheduled_platform: scheduled.map(str::to_owned),
         effective_platform: effective.map(str::to_owned),
     })
@@ -153,7 +152,7 @@ fn platform(s: &Stop, scheduled: &Option<String>, effective: &Option<String>) ->
 fn detail_platform(s: &Stop, call: &Call) -> Option<Platform> {
     let departure = platform(s, &call.scheduled_dep_platform, &call.dep_platform);
     let arrival = platform(s, &call.scheduled_arr_platform, &call.arr_platform);
-    // Preserve the display precedence: effective departure, effective arrival,
+    // Preserve event selection precedence: effective departure, effective arrival,
     // scheduled departure, then scheduled arrival. Never pair planned
     // departure with effective arrival (or vice versa).
     if departure.as_ref().is_some_and(|p| p.effective_platform.is_some()) {
@@ -273,7 +272,6 @@ mod tests {
         assert_eq!(t.id,"night"); assert_eq!(stop.sequence,2);
         let now=1798523023;
         let r=from_board(t,stop,&key,row,false,now);
-        assert_eq!(r.platforms[0].platform, "1");
         assert_eq!(r.platforms[0].scheduled_platform.as_deref(), Some("1"));
         assert_eq!(r.platforms[0].effective_platform, None);
         let entity=r.entity.unwrap();assert_eq!(entity.id,"night@20261228");
@@ -324,7 +322,6 @@ mod tests {
         for (arrivals, scheduled, effective) in [(false, "4", "9"), (true, "2", "3")] {
             let record = from_board(trip, stop, &key, &row, arrivals, now);
             let p = &record.platforms[0];
-            assert_eq!(p.platform, effective);
             assert_eq!(p.scheduled_platform.as_deref(), Some(scheduled));
             assert_eq!(p.effective_platform.as_deref(), Some(effective));
             assert!(record.entity.is_none());
@@ -350,14 +347,12 @@ mod tests {
         let row = Train { stops: Some(vec![call]), ..Default::default() };
         let record = from_detail(trip, &key, &row, now);
         let p = &record.platforms[0];
-        assert_eq!(p.platform, "3");
         assert_eq!(p.scheduled_platform.as_deref(), Some("2"));
         assert_eq!(p.effective_platform.as_deref(), Some("3"));
 
         let mut call = row.stops.unwrap().pop().unwrap();
         call.dep_platform = Some("9".into());
         let p = detail_platform(stop, &call).unwrap();
-        assert_eq!(p.platform, "9");
         assert_eq!(p.scheduled_platform.as_deref(), Some("4"));
         assert_eq!(p.effective_platform.as_deref(), Some("9"));
 
@@ -365,7 +360,6 @@ mod tests {
         call.dep_platform = None;
         call.scheduled_arr_platform = Some("-".into());
         let p = detail_platform(stop, &call).unwrap();
-        assert_eq!(p.platform, "3");
         assert_eq!(p.scheduled_platform, None);
         assert_eq!(p.effective_platform.as_deref(), Some("3"));
     }
@@ -377,11 +371,9 @@ mod tests {
         for unavailable in [None, Some("".into()), Some(" ".into()), Some("-".into()), Some("--".into())] {
             assert!(platform(stop, &unavailable, &unavailable).is_none());
             let p = platform(stop, &Some("4".into()), &unavailable).unwrap();
-            assert_eq!(p.platform, "4");
             assert_eq!(p.scheduled_platform.as_deref(), Some("4"));
             assert_eq!(p.effective_platform, None);
             let p = platform(stop, &unavailable, &Some("7".into())).unwrap();
-            assert_eq!(p.platform, "7");
             assert_eq!(p.scheduled_platform, None);
             assert_eq!(p.effective_platform.as_deref(), Some("7"));
         }
@@ -392,7 +384,6 @@ mod tests {
         assert_eq!(serde_json::to_value(scheduled_only).unwrap(), serde_json::json!({
             "stop_id": stop.id,
             "sequence": stop.sequence,
-            "platform": "4",
             "scheduled_platform": "4",
             "effective_platform": null
         }));
