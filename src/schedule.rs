@@ -53,7 +53,7 @@ pub fn station_code(s: &str) -> Option<String> {
     }
     // Trenitalia's NeTEx stop identifiers are namespaced, e.g.
     // IT::ScheduledStopPoint:railTRENITALIA:830009043.
-    let tail = s.rsplit_once(":railTRENITALIA:")?.1;
+    let tail = s.rsplit_once(":railTRENITALIA:").or_else(|| s.rsplit_once(":otherTRENITALIA:"))?.1;
     let digits = tail.strip_prefix("8300")?;
     (digits.len() == 5 && digits.bytes().all(|b| b.is_ascii_digit())).then(|| format!("S{digits}"))
 }

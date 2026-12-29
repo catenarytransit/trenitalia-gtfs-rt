@@ -254,6 +254,8 @@ mod tests {
     #[test]
     fn identifiers_are_conservative() {
         assert_eq!(station_code("IT::StopPlace:railTRENITALIA:830009043").as_deref(),Some("S09043"));
+        assert_eq!(station_code("IT::ScheduledStopPoint:otherTRENITALIA:830008406").as_deref(),Some("S08406"));
+        assert_eq!(station_code("IT::StopPlace:otherTRENITALIA:830001700").as_deref(),Some("S01700"));
         assert!(station_code("other:830009043").is_none());
         assert_eq!(train_number("ICN 799"),Some(799));
         assert!(train_number("123/456").is_none());

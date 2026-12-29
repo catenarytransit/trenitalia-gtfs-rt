@@ -62,8 +62,9 @@ and the permitted request rate.
 ## Matching and data quality
 
 - Station codes derive from explicit GTFS stop_code/stop_id, the known
-  Trenitalia NeTEx railTRENITALIA:8300xxxxx identifier convention (inferred
-  mapping; validate against actual stations), parent station IDs, or the
+  Trenitalia NeTEx railTRENITALIA:8300xxxxx and otherTRENITALIA:8300xxxxx
+  identifier conventions (verified against station identifiers in the actual
+  public GTFS release; only used for rail trips), parent station IDs, or the
   optional station map. Unknown mappings are not guessed by name.
 - Train numbers derive from a single numeric token in trip_short_name.
   Trips on non-rail routes and ambiguous matches are excluded.
