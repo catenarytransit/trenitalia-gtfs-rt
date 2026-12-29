@@ -6,7 +6,8 @@ realtime poller, an in-memory dated trip cache, and a lightweight HTTP server.
 
 ## Run
 
-Requires stable Rust (edition 2024), a working Viaggiatreno connection and
+Requires stable Rust (edition 2024), the Protocol Buffers compiler (protoc),
+a working Viaggiatreno connection and
 the Catenary Trenitalia static GTFS. The default static source is the same
 NeTEx-derived schedule published by
 [pfaedled-gtfs-actions](https://github.com/catenarytransit/pfaedled-gtfs-actions/releases/tag/latest).
@@ -91,3 +92,8 @@ The test fixture includes a reduced station-board example with an overnight ICN
 and a negative/null delay; unit tests use a synthetic GTFS ZIP.
 
     cargo test --all-targets
+
+To validate the currently published static release without sending any
+Viaggiatreno requests and display station mapping coverage:
+
+    cargo run --release -- --check-static

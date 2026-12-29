@@ -166,7 +166,7 @@ impl Schedule {
         Ok(schedule)
     }
     pub fn candidates(&self, number: u32, day: NaiveDate) -> impl Iterator<Item=&Trip> {
-        self.numbers.get(&number).into_iter().flatten().map(|&i| &self.trips[i]).filter(move |t| self.active(t,day))
+        self.numbers.get(&number).into_iter().flatten().map(move |&i| &self.trips[i]).filter(move |t| self.active(t,day))
     }
     pub fn active_origins(&self, day: NaiveDate, now: i64, horizon: i64) -> Vec<String> {
         let mut stations = HashSet::new();

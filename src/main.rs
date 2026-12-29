@@ -238,6 +238,15 @@ fn healthy(s:&State,now:i64,ttl:i64)->bool {s.ready && s.last_success.is_some_an
 async fn main()->Result<()> {
     let c=Config::load()?;
     let http=reqwest::Client::builder().timeout(Duration::from_secs(20)).user_agent("Catenary-Trenitalia-GTFS-RT/0.1").build()?;
+    if env::args().nth(1).as_deref()==Some("--check-static") {
+        let s=load_static(&c,&http).await?;
+        let mapped=s.trips.iter().filter(|t|t.stops.first().is_some_and(|stop|!stop.station.is_empty())).count();
+        let stops=s.trips.iter().flat_map(|t|t.stops.iter()).count();
+        let mapped_stops=s.trips.iter().flat_map(|t|t.stops.iter()).filter(|stop|!stop.station.is_empty()).count();
+        println!("{}",serde_json::json!({"rail_trips":s.trips.len(),"mapped_origins":mapped,"stop_times":stops,"mapped_stop_times":mapped_stops}));
+        ensure!(mapped>0,"no mapped train origins");
+        return Ok(());
+    }
     let state=Shared::default();
     tokio::spawn(poll(c.clone(),state.clone(),http));
     let ttl=c.ttl;
