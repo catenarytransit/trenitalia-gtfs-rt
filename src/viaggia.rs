@@ -136,7 +136,21 @@ fn event(day: NaiveDate, planned: Option<i64>, actual: Option<i64>, delay: Optio
     })?;
     Some(StopTimeEvent { time: Some(time), delay: i32::try_from(time-scheduled).ok(), ..Default::default() })
 }
-pub fn instance(t: &Trip,key: &TrainKey) -> String { format!("{}@{}",t.id,key.day.format("%Y%m%d")) }
+/// Canonical GTFS trip identity, independent of whether the observation
+/// contains a GTFS-RT entity (platform-only observations may not).
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub struct TripInstance {
+    pub trip_id: String,
+    pub start_date: NaiveDate,
+}
+impl TripInstance {
+    fn entity_id(&self) -> String {
+        format!("{}@{}", self.trip_id, self.start_date.format("%Y%m%d"))
+    }
+}
+pub fn instance(t: &Trip, key: &TrainKey) -> TripInstance {
+    TripInstance { trip_id: t.id.clone(), start_date: key.day }
+}
 fn record(t: &Trip,key: &TrainKey,row: &Train,now: i64,updates: Vec<StopTimeUpdate>,platforms: Vec<Platform>,detailed: bool) -> Record {
     let mut tu = TripUpdate::default();
     tu.trip.trip_id=Some(t.id.clone());
@@ -144,7 +158,7 @@ fn record(t: &Trip,key: &TrainKey,row: &Train,now: i64,updates: Vec<StopTimeUpda
     tu.trip.schedule_relationship=Some(if row.canceled(){ScheduleRelationship::Canceled}else{ScheduleRelationship::Scheduled} as i32);
     tu.timestamp=Some(unix(row.detail_observed.or(row.observed)).filter(|v| *v<=now).unwrap_or(now) as u64);
     tu.stop_time_update=if row.canceled(){vec![]}else{updates};
-    let entity=(row.canceled() || !tu.stop_time_update.is_empty()).then(|| FeedEntity { id:instance(t,key),trip_update:Some(tu),..Default::default() });
+    let entity=(row.canceled() || !tu.stop_time_update.is_empty()).then(|| FeedEntity { id:instance(t,key).entity_id(),trip_update:Some(tu),..Default::default() });
     let end=t.stops.last().and_then(|s| s.arr.or(s.dep)).map(|s| epoch(key.day,s)).unwrap_or(now)
         + i64::from(row.delay.unwrap_or(0).max(0))*60;
     Record {entity,platforms:if row.canceled(){vec![]}else{platforms},fetched:now,end,detailed}
