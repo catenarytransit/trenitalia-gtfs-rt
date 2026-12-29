@@ -23,18 +23,58 @@ Or:
 ## HTTP endpoints
 
 - GET /gtfs-rt — full-dataset GTFS-RT 2.0 protobuf (TripUpdates).
-- GET /platforms-v2 — Darwin-compatible JSON map from canonical trip ID to
-  an array of {stop_id, sequence, platform} records. Current Italian service
-  date is preferred; otherwise an active overnight instance is returned.
-  Use ?start_date=YYYYMMDD for a specific date.
+- GET /platforms — JSON snapshot keyed by GTFS service date (YYYYMMDD),
+  then canonical GTFS trip ID, then an array of stop platform records.
+  Returns all active dated instances by default; use
+  ?start_date=YYYYMMDD to restrict the snapshot to one service date.
 - GET /health — JSON readiness, static data availability, last upstream
   success and number of cached instances. Returns HTTP 503 until the service
   has static GTFS and a recent successful upstream response. The feed and
   platform endpoint likewise return 503 when unavailable.
 
     curl -o trip-updates.pb http://localhost:8080/gtfs-rt
-    curl http://localhost:8080/platforms-v2
+    curl http://localhost:8080/platforms
+    curl "http://localhost:8080/platforms?start_date=20261228"
     curl http://localhost:8080/health
+
+### Platform snapshot format
+
+```json
+{
+  "20261228": {
+    "example_trip": [
+      {"stop_id": "S08406", "sequence": 2, "platform": "4"}
+    ]
+  },
+  "20261229": {
+    "example_trip": [
+      {"stop_id": "S08406", "sequence": 2, "platform": "9"}
+    ]
+  }
+}
+```
+
+The service date is the originating scheduled GTFS service day in Europe/Rome
+and matches GTFS-RT `TripDescriptor.start_date`; it is not the calendar date
+of an individual stop or the date of the HTTP request. An overnight trip
+calling at a stop after midnight retains its original service date. The same
+canonical trip ID can be present on multiple dates simultaneously.
+
+Consumers should look up `snapshot[start_date][trip_id]`, then select a record
+by GTFS `stop_sequence` (published as `sequence`; `stop_id` is the canonical
+GTFS stop ID). Platform-only observations are included even when there is no
+corresponding GTFS-RT entity. Missing, expired, or canceled observations are
+not included; a missing date/trip/stop does not imply a platform assignment.
+The response is a full snapshot of currently cached observations, not a
+historical archive or a complete static timetable.
+
+Filtering with `?start_date=YYYYMMDD` retains the same nested format. A valid
+date with no observations returns HTTP 200 and `{}`; an invalid date
+returns HTTP 400. An unavailable feed returns HTTP 503 and `{}`.
+
+**Breaking change:** `/platforms-v2` has been removed. Update consumers to
+request `/platforms` and supply the trip's actual service date when looking up
+platforms. No current-day preference or date fallback is applied.
 
 ## Configuration
 

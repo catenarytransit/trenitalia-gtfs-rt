@@ -7,7 +7,7 @@ use chrono_tz::Europe::Rome;
 use gtfs_realtime::{FeedHeader, FeedMessage, trip_descriptor::ScheduleRelationship};
 use prost::Message;
 use schedule::{Schedule, epoch, midnight_ms};
-use viaggia::{Train, TrainKey, Record, Platform};
+use viaggia::{Train, TrainKey, Record, TripInstance, Platform};
 use std::{collections::{BTreeMap, BTreeSet, HashMap}, env, path::PathBuf, sync::{Arc,RwLock}, time::Duration};
 use tokio::time::{Instant, sleep, sleep_until};
 use warp::{Filter, http::StatusCode};
@@ -46,7 +46,7 @@ impl Config {
 struct State {
     ready: bool,
     last_success: Option<i64>,
-    records: BTreeMap<String,Record>,
+    records: BTreeMap<TripInstance,Record>,
 }
 type Shared=Arc<RwLock<State>>;
 struct Api {
@@ -80,7 +80,7 @@ async fn load_static(c:&Config,http:&reqwest::Client) -> Result<Schedule> {
     tokio::task::spawn_blocking(move||Schedule::load(bytes,mapping.as_deref())).await?
 }
 fn active_record(r:&Record, now:i64,ttl:i64)->bool {r.fetched>=now-ttl && r.end>=now-3600}
-fn install(shared:&Shared,key:String,mut record:Record,ttl:i64) {
+fn install(shared:&Shared,key:TripInstance,mut record:Record,ttl:i64) {
     let mut state=shared.write().unwrap();
     // Keep a fresh, detailed update when a less precise board observation arrives,
     // except that an explicit cancellation must override.
@@ -234,6 +234,73 @@ async fn poll(c:Config,shared:Shared,http:reqwest::Client) {
     }
 }
 fn healthy(s:&State,now:i64,ttl:i64)->bool {s.ready && s.last_success.is_some_and(|t|t>=now-ttl)}
+/// A full snapshot grouped by GTFS service date, then canonical trip ID.
+type PlatformSnapshot<'a> = BTreeMap<String, BTreeMap<&'a str, &'a [Platform]>>;
+
+fn platform_snapshot(
+    state: &State,
+    now: i64,
+    ttl: i64,
+    start_date: Option<chrono::NaiveDate>,
+) -> PlatformSnapshot<'_> {
+    let mut data = PlatformSnapshot::new();
+    for (instance, record) in &state.records {
+        if !active_record(record, now, ttl) || record.platforms.is_empty()
+            || start_date.is_some_and(|date| date != instance.start_date)
+        {
+            continue;
+        }
+        data.entry(instance.start_date.format("%Y%m%d").to_string())
+            .or_default()
+            .insert(instance.trip_id.as_str(), record.platforms.as_slice());
+    }
+    data
+}
+
+#[derive(serde::Deserialize)]
+struct PlatformQuery {
+    start_date: Option<String>,
+}
+
+fn platforms_route(
+    shared: Shared,
+    ttl: i64,
+) -> impl Filter<Extract = (impl warp::Reply,), Error = warp::Rejection> + Clone {
+    warp::path("platforms")
+        .and(warp::path::end())
+        .and(warp::get())
+        .and(warp::query::<PlatformQuery>())
+        .map(move |query: PlatformQuery| {
+            let start_date = match query.start_date.as_deref() {
+                None => None,
+                Some(value) => {
+                    let parsed = (value.len() == 8 && value.bytes().all(|b| b.is_ascii_digit()))
+                        .then(|| schedule::date(value))
+                        .flatten();
+                    let Some(date) = parsed else {
+                        return warp::reply::with_status(
+                            warp::reply::json(&"invalid start_date (expected YYYYMMDD)"),
+                            StatusCode::BAD_REQUEST,
+                        );
+                    };
+                    Some(date)
+                }
+            };
+            let state = shared.read().unwrap();
+            let now = Utc::now().timestamp();
+            if !healthy(&state, now, ttl) {
+                return warp::reply::with_status(
+                    warp::reply::json(&PlatformSnapshot::new()),
+                    StatusCode::SERVICE_UNAVAILABLE,
+                );
+            }
+            warp::reply::with_status(
+                warp::reply::json(&platform_snapshot(&state, now, ttl, start_date)),
+                StatusCode::OK,
+            )
+        })
+}
+
 #[tokio::main]
 async fn main()->Result<()> {
     let c=Config::load()?;
@@ -260,26 +327,8 @@ async fn main()->Result<()> {
             entity:state.records.values().filter(|r|active_record(r,now,ttl)).filter_map(|r|r.entity.clone()).collect()};
         warp::reply::with_status(warp::reply::with_header(feed.encode_to_vec(),"content-type","application/x-protobuf"),StatusCode::OK)
     });
+    let platforms = platforms_route(state.clone(), ttl);
     let st=state.clone();
-    let platforms=warp::path("platforms-v2").and(warp::path::end()).and(warp::get()).and(warp::query::<HashMap<String,String>>()).map(move|query:HashMap<String,String>|{
-        let state=st.read().unwrap(); let now=Utc::now().timestamp();
-        let today=Utc::now().with_timezone(&Rome).date_naive().format("%Y%m%d").to_string();
-        let requested=query.get("start_date");
-        if requested.is_some_and(|d|schedule::date(d).is_none()) {
-            return warp::reply::with_status(warp::reply::json(&"invalid start_date (expected YYYYMMDD)"),StatusCode::BAD_REQUEST);
-        }
-        let mut selected:BTreeMap<&str,(&str,&Vec<Platform>)>=BTreeMap::new();
-        for (key,r) in &state.records {
-            if !active_record(r,now,ttl)||r.platforms.is_empty(){continue;}
-            let Some((trip,date))=key.rsplit_once('@')else{continue;};
-            if requested.is_some_and(|d| d!=date){continue;}
-            if selected.get(trip).is_none_or(|(previous,_)|date==today || (*previous!=today && date<*previous)) {
-                selected.insert(trip,(date,&r.platforms));
-            }
-        }
-        let data:BTreeMap<_,_>=selected.into_iter().map(|(k,(_,v))|(k,v)).collect();
-        warp::reply::with_status(warp::reply::json(&data),if healthy(&state,now,ttl){StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE})
-    });
     let health=warp::path("health").and(warp::path::end()).and(warp::get()).map(move||{
         let state=state.read().unwrap(); let now=Utc::now().timestamp(); let ok=healthy(&state,now,ttl);
         warp::reply::with_status(warp::reply::json(&serde_json::json!({"ready":ok,"static_loaded":state.ready,"last_success":state.last_success,"cached_instances":state.records.values().filter(|r|active_record(r,now,ttl)).count()})),if ok{StatusCode::OK}else{StatusCode::SERVICE_UNAVAILABLE})
@@ -287,4 +336,124 @@ async fn main()->Result<()> {
     eprintln!("listening on port {}",c.port);
     warp::serve(realtime.or(platforms).or(health)).run(([0,0,0,0],c.port)).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod platform_tests {
+    use super::*;
+    use chrono::NaiveDate;
+    use serde_json::{Value, json};
+
+    const TTL: i64 = 900;
+
+    fn day(value: &str) -> NaiveDate {
+        schedule::date(value).unwrap()
+    }
+
+    fn observed(trip_id: &str, start_date: &str, platform: &str, now: i64) -> (TripInstance, Record) {
+        (
+            TripInstance { trip_id: trip_id.into(), start_date: day(start_date) },
+            Record {
+                entity: None, // Platform-only observations must survive.
+                platforms: vec![Platform { stop_id: "Roma".into(), sequence: 2, platform: platform.into() }],
+                fetched: now,
+                end: now + 3600,
+                detailed: false,
+            },
+        )
+    }
+
+    #[test]
+    fn overnight_trip_instances_are_distinct_and_use_origin_service_date() {
+        let trip = schedule::Trip {
+            id: "ICN@799".into(),
+            service: "daily".into(),
+            number: 799,
+            stops: vec![
+                schedule::Stop { id: "Torino".into(), station: "S00219".into(), sequence: 1, arr: None, dep: Some(23 * 3600) },
+                schedule::Stop { id: "Roma".into(), station: "S08406".into(), sequence: 2, arr: Some(29 * 3600), dep: Some(29 * 3600 + 60) },
+            ],
+        };
+        let previous = TrainKey { origin: "S00219".into(), number: 799, day: day("20261228") };
+        let current = TrainKey { day: day("20261229"), ..previous.clone() };
+        let now = epoch(previous.day, 29 * 3600);
+        let shared = Shared::default();
+        for (key, platform) in [(&previous, "4"), (&current, "9")] {
+            let row = Train { dep_platform: Some(platform.into()), ..Default::default() };
+            let record = viaggia::from_board(&trip, &trip.stops[1], key, &row, false, now);
+            assert!(record.entity.is_none());
+            install(&shared, viaggia::instance(&trip, key), record, TTL);
+        }
+        let state = shared.read().unwrap();
+        let data = serde_json::to_value(platform_snapshot(&state, now, TTL, None)).unwrap();
+        assert_eq!(data, json!({
+            "20261228": {"ICN@799": [{"stop_id": "Roma", "sequence": 2, "platform": "4"}]},
+            "20261229": {"ICN@799": [{"stop_id": "Roma", "sequence": 2, "platform": "9"}]}
+        }));
+        drop(state);
+
+        // A cancellation for one service day must not remove the other day's platforms.
+        let canceled = Train { measure: Some(1), ..Default::default() };
+        let record = viaggia::from_detail(&trip, &previous, &canceled, now);
+        install(&shared, viaggia::instance(&trip, &previous), record, TTL);
+        let state = shared.read().unwrap();
+        let data = serde_json::to_value(platform_snapshot(&state, now, TTL, None)).unwrap();
+        assert_eq!(data, json!({"20261229": {"ICN@799": [{"stop_id": "Roma", "sequence": 2, "platform": "9"}]}}));
+    }
+
+    #[tokio::test]
+    async fn platform_http_contract() {
+        let now = Utc::now().timestamp();
+        let shared = Shared::default();
+        {
+            let mut state = shared.write().unwrap();
+            state.ready = true;
+            state.last_success = Some(now);
+            for (id, date, platform) in [
+                ("night", "20261228", "4"),
+                ("night", "20261229", "9"),
+                ("night", "20261230", "2"),
+            ] {
+                let (key, record) = observed(id, date, platform, now);
+                state.records.insert(key, record);
+            }
+            let (key, mut stale) = observed("stale", "20261228", "7", now);
+            stale.fetched = now - TTL - 1;
+            state.records.insert(key, stale);
+            let (key, mut ended) = observed("ended", "20261228", "8", now);
+            ended.end = now - 3601;
+            state.records.insert(key, ended);
+            let (key, mut empty) = observed("empty", "20261228", "1", now);
+            empty.platforms.clear();
+            state.records.insert(key, empty);
+        }
+        let route = platforms_route(shared.clone(), TTL);
+        let response = warp::test::request().path("/platforms").reply(&route).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let data: Value = serde_json::from_slice(response.body()).unwrap();
+        assert_eq!(data, json!({
+            "20261228": {"night": [{"stop_id":"Roma","sequence":2,"platform":"4"}]},
+            "20261229": {"night": [{"stop_id":"Roma","sequence":2,"platform":"9"}]},
+            "20261230": {"night": [{"stop_id":"Roma","sequence":2,"platform":"2"}]}
+        }));
+
+        let response = warp::test::request().path("/platforms?start_date=20261229").reply(&route).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(serde_json::from_slice::<Value>(response.body()).unwrap(),
+            json!({"20261229": {"night": [{"stop_id":"Roma","sequence":2,"platform":"9"}]}}));
+        let response = warp::test::request().path("/platforms?start_date=20270101").reply(&route).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(serde_json::from_slice::<Value>(response.body()).unwrap(), json!({}));
+
+        for path in ["/platforms?start_date=20260230", "/platforms?start_date=2026-12-29", "/platforms?start_date=", "/platforms?start_date=2026129"] {
+            assert_eq!(warp::test::request().path(path).reply(&route).await.status(), StatusCode::BAD_REQUEST);
+        }
+        assert_eq!(warp::test::request().path("/platforms-v2").reply(&route).await.status(), StatusCode::NOT_FOUND);
+        assert_eq!(warp::test::request().path("/platforms/extra").reply(&route).await.status(), StatusCode::NOT_FOUND);
+
+        shared.write().unwrap().last_success = Some(now - TTL - 1);
+        let response = warp::test::request().path("/platforms").reply(&route).await;
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(serde_json::from_slice::<Value>(response.body()).unwrap(), json!({}));
+    }
 }
