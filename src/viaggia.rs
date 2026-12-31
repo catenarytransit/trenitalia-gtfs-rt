@@ -78,7 +78,7 @@ pub struct Call {
     #[serde(rename = "binarioProgrammatoArrivoDescrizione")]
     pub scheduled_arr_platform: Option<String>,
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Platform {
     pub stop_id: String,
     pub sequence: u32,
