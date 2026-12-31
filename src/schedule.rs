@@ -3,9 +3,8 @@ use chrono::{Datelike, Duration, NaiveDate, TimeZone};
 use chrono_tz::Europe::Rome;
 use serde::Deserialize;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     io::{Cursor, Read},
-    path::Path,
 };
 
 #[derive(Clone, Debug)]
@@ -163,7 +162,7 @@ impl Schedule {
             day >= start && day <= end && days[day.weekday().num_days_from_monday() as usize] == 1
         })
     }
-    pub fn load(bytes: Vec<u8>, mapping: Option<&Path>) -> Result<Self> {
+    pub fn load(bytes: Vec<u8>, mapping: Option<&[u8]>) -> Result<Self> {
         let mut zip = zip::ZipArchive::new(Cursor::new(bytes))?;
         // Catenary's release nests the GTFS files in trenitalia_gtfs_out/.
         let files: Vec<String> = zip.file_names().map(str::to_owned).collect();
@@ -202,8 +201,8 @@ impl Schedule {
             }
             parents.push((r.stop_id, r.parent_station));
         }
-        if let Some(path) = mapping {
-            for row in csv::Reader::from_path(path)?.deserialize::<Mapping>() {
+        if let Some(bytes) = mapping {
+            for row in csv::Reader::from_reader(bytes).deserialize::<Mapping>() {
                 let row = row?;
                 let code =
                     station_code(&row.station_code).context("invalid explicit station code")?;
@@ -295,38 +294,118 @@ impl Schedule {
             .map(move |&i| &self.trips[i])
             .filter(move |t| self.active(t, day))
     }
-    pub fn active_origins(&self, day: NaiveDate, now: i64, horizon: i64) -> Vec<String> {
-        let mut stations = HashSet::new();
-        for d in [day - Duration::days(1), day, day + Duration::days(1)] {
-            for t in &self.trips {
-                let (Some(first), Some(last)) = (t.stops.first(), t.stops.last()) else {
+}
+
+/// A rolling five-service-day index. Hour buckets contain the trips overlapping
+/// that hour, while station calls are binary-searched by absolute event time.
+/// Build only on timetable replacement or Rome date rollover, not every poll.
+pub struct ActiveIndex {
+    pub day: NaiveDate,
+    trips: Vec<(i64, i64, crate::viaggia::TrainKey)>,
+    buckets: HashMap<i64, Vec<usize>>,
+    calls: Vec<(i64, String)>,
+}
+
+impl ActiveIndex {
+    pub fn build(schedule: &Schedule, day: NaiveDate) -> Self {
+        let mut index = Self {
+            day,
+            trips: Vec::new(),
+            buckets: HashMap::new(),
+            calls: Vec::new(),
+        };
+        // GTFS loader accepts times up to (but not including) 72:00.
+        for offset in -3..=1 {
+            let date = day + Duration::days(offset);
+            let anchor = epoch(date, 0);
+            for trip in &schedule.trips {
+                let (Some(first), Some(last)) = (trip.stops.first(), trip.stops.last()) else {
                     continue;
                 };
-                let (Some(start), Some(end)) = (first.dep.or(first.arr), last.arr.or(last.dep))
-                else {
+                let (Some(start), Some(end)) = (first.dep.or(first.arr), last.arr.or(last.dep)) else {
                     continue;
                 };
-                if epoch(d, start) <= now + horizon
-                    && epoch(d, end) >= now - 3600
-                    && self.active(t, d)
-                {
-                    // Query both origins and stopping points so an already departed train
-                    // remains discoverable even when its origin board no longer lists it.
-                    for s in &t.stops {
-                        if !s.station.is_empty()
-                            && s.dep.or(s.arr).is_some_and(|time| {
-                                let e = epoch(d, time);
-                                e >= now - 3600 && e <= now + horizon
-                            })
-                        {
-                            stations.insert(s.station.clone());
+                if end < start || !schedule.active(trip, date) {
+                    continue;
+                }
+                let (start, end) = (anchor + start, anchor + end);
+                if !first.station.is_empty() {
+                    let i = index.trips.len();
+                    index.trips.push((start, end, crate::viaggia::TrainKey {
+                        origin: first.station.clone(),
+                        number: trip.number,
+                        day: date,
+                    }));
+                    for hour in start.div_euclid(3600)..=end.div_euclid(3600) {
+                        index.buckets.entry(hour).or_default().push(i);
+                    }
+                }
+                for stop in &trip.stops {
+                    if !stop.station.is_empty() {
+                        if let Some(time) = stop.dep.or(stop.arr) {
+                            let time = anchor + time;
+                            // Match station selection's trip-overlap requirement.
+                            if time >= start && time <= end {
+                                index.calls.push((time, stop.station.clone()));
+                            }
                         }
                     }
                 }
             }
         }
-        let mut stations: Vec<_> = stations.into_iter().collect();
-        stations.sort();
-        stations
+        index.calls.sort_unstable();
+        index.calls.dedup();
+        index
+    }
+
+    pub fn train_keys(&self, now: i64) -> BTreeSet<crate::viaggia::TrainKey> {
+        let (lo, hi) = (now - 3600, now + 1800);
+        let mut visited = HashSet::new();
+        let mut keys = BTreeSet::new();
+        for hour in lo.div_euclid(3600)..=hi.div_euclid(3600) {
+            for &i in self.buckets.get(&hour).into_iter().flatten() {
+                if visited.insert(i) {
+                    let (start, end, key) = &self.trips[i];
+                    if *start <= hi && *end >= lo {
+                        keys.insert(key.clone());
+                    }
+                }
+            }
+        }
+        keys
+    }
+
+    pub fn stations(&self, now: i64) -> BTreeSet<String> {
+        let lo = self.calls.partition_point(|(t, _)| *t < now - 3600);
+        let hi = self.calls.partition_point(|(t, _)| *t <= now + 3600);
+        self.calls[lo..hi].iter().map(|(_, station)| station.clone()).collect()
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+    #[test]
+    fn indexed_selection_handles_overnight_and_calendar_exceptions() {
+        let day = date("20261230").unwrap();
+        let mut schedule = Schedule::default();
+        let stop = |station: &str, time| Stop {
+            id: station.into(), station: station.into(), sequence: 1,
+            arr: Some(time), dep: Some(time),
+        };
+        schedule.trips.push(Trip {
+            id: "overnight".into(), service: "night".into(), number: 42,
+            stops: vec![stop("S00001", 23 * 3600), stop("S00002", 49 * 3600)],
+        });
+        let previous = day - Duration::days(2);
+        schedule.exceptions.insert(("night".into(), previous), true);
+        let index = ActiveIndex::build(&schedule, day);
+        let now = epoch(day, 3600);
+        let keys = index.train_keys(now);
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys.first().unwrap().day, previous);
+        assert_eq!(index.stations(now), BTreeSet::from(["S00002".into()]));
+        assert!(index.train_keys(now + 3601).is_empty());
+        assert!(index.stations(now + 3601).is_empty());
     }
 }

@@ -18,7 +18,7 @@ Nested ZIP directories are supported.
 Or:
 
     docker build -t trenitalia-gtfs-rt .
-    docker run --rm -p 8080:8080 trenitalia-gtfs-rt
+    docker run --rm -p 8080:8080 -v trenitalia-cache:/var/cache/trenitalia trenitalia-gtfs-rt
 
 ## HTTP endpoints
 
@@ -107,7 +107,9 @@ platforms. No current-day preference or date fallback is applied.
 | BOARD_STATIONS_PER_CYCLE | 20 | Rotating budget; two requests per station |
 | DETAIL_REQUESTS_PER_CYCLE | 100 | Max train-detail requests per cycle |
 | POLL_SECONDS | 60 | Minimum time between cycle starts |
-| REQUEST_SPACING_MS | 500 | Minimum spacing between request starts |
+| REQUEST_SPACING_MS | 500 | Globally enforced minimum spacing between upstream request starts |
+| REQUEST_CONCURRENCY | 8 | Maximum in-flight upstream requests (1–128) |
+| CACHE_DIR | ./cache | Persistent cache directory (Docker: /var/cache/trenitalia) |
 | CACHE_TTL_SECONDS | 900 | Stale observations and upstream health timeout |
 | STATIC_REFRESH_SECONDS | 3600 | Static schedule refresh interval |
 
@@ -116,7 +118,41 @@ require browser cookies and backs off on 403, 429 and 503. The request budgets
 and spacing are conservative starting values, **not a guarantee of API
 capacity**. Coordinate with the upstream provider before increasing volume.
 National coverage and refresh latency depend on the number of active trains
-and the permitted request rate.
+and the permitted request rate. Concurrent requests overlap network latency;
+they do not multiply the global request rate (2 starts/second by default).
+All workers share backoff for 403, 429 and 503, and deferred requests do not
+count as attempts in scheduling fairness.
+
+### Polling and persistence
+
+An hourly-bucket index of trip intervals and a sorted station-call index are
+built on schedule replacement or Rome service-day rollover. Each cycle only
+examines nearby buckets and a binary-searched station-call time window.
+The index spans yesterday and earlier overnight services (up to 72-hour
+GTFS times), today and tomorrow, respecting calendar exceptions. Trains are
+selected within the existing -60/+30 minute trip window, stations within
+±60 minutes of scheduled calls. Recently discovered board trains are included
+in the detail queue even when outside the scheduled active window.
+
+Station and train budgets favor the least recently attempted entries; the
+worker pool refills as requests complete. The existing budgets and rate are
+unchanged by default. The poll log includes candidate counts and cycle time.
+
+The cache directory contains a validated static GTFS ZIP and a versioned
+realtime checkpoint containing dated trip IDs, protobuf entities, platform
+observations and original freshness timestamps. Writes use temporary files,
+fsync and atomic rename. Startup can reuse the last schedule when upstream is
+unavailable; realtime records are restored only if they match the schedule
+and are still within the configured TTL. Expired records and timestamps are
+never renewed by a restart. Cache failures are logged and do not prevent
+normal in-memory operation. Static refresh runs in the background once a
+usable schedule exists; an identical ZIP and station map do not clear the
+realtime cache.
+
+Use a persistent volume with a writable directory owned by UID 65534 for
+Docker. Use a separate cache directory per service process. The cache is a
+checkpoint, not a historical archive; one completed polling cycle may be lost
+on an abrupt shutdown.
 
 ## Matching and data quality
 
@@ -141,8 +177,8 @@ and the permitted request rate.
 - Platforms preserve both scheduled and effective platform descriptions. Platform
   only data remains separate from trip updates. The service does not fabricate
   GPS positions, vehicle formations, or network-wide alerts.
-- Cached observations expire; static reload invalidates old records so
-  changed trip IDs or stop sequences are not served.
+- Cached observations expire; a changed static schedule invalidates old records
+  so changed trip IDs or stop sequences are not served.
 
 The upstream API is undocumented officially; see the community
 [Viaggiatreno reference](https://github.com/MarcoBuster/railway-opendata/blob/master/docs/VIAGGIATRENO.md).
