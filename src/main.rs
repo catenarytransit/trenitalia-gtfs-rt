@@ -1,20 +1,21 @@
+mod cache;
 mod schedule;
 mod viaggia;
 
 use anyhow::{Context, Result, ensure};
-use chrono::{Duration as ChronoDuration, Utc};
+use chrono::Utc;
 use chrono_tz::Europe::Rome;
 use gtfs_realtime::{FeedHeader, FeedMessage, trip_descriptor::ScheduleRelationship};
 use prost::Message;
-use schedule::{Schedule, epoch, midnight_ms};
+use schedule::{ActiveIndex, Schedule, midnight_ms};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     env,
     path::PathBuf,
     sync::{Arc, RwLock},
     time::Duration,
 };
-use tokio::time::{Instant, sleep, sleep_until};
+use tokio::{sync::Mutex, task::JoinSet, time::{Instant, sleep, sleep_until}};
 use viaggia::{Platform, Record, Train, TrainKey, TripInstance};
 use warp::{Filter, http::StatusCode};
 
@@ -33,6 +34,8 @@ struct Config {
     ttl: i64,
     refresh: u64,
     port: u16,
+    concurrency: usize,
+    cache_dir: PathBuf,
 }
 fn setting<T: std::str::FromStr>(name: &str, default: T) -> Result<T> {
     match env::var(name) {
@@ -75,83 +78,109 @@ impl Config {
             ttl: setting("CACHE_TTL_SECONDS", 900)?,
             refresh: setting("STATIC_REFRESH_SECONDS", 3600)?,
             port: setting("PORT", 8080)?,
+            concurrency: setting("REQUEST_CONCURRENCY", 8)?,
+            cache_dir: env::var_os("CACHE_DIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("./cache")),
         };
         ensure!(
             c.interval > 0
                 && c.ttl > 0
                 && c.refresh > 0
                 && !c.request_spacing.is_zero()
-                && c.detail_budget > 0,
-            "invalid zero/negative interval or detail budget"
+                && c.detail_budget > 0
+                && (1..=128).contains(&c.concurrency),
+            "invalid interval, detail budget or concurrency (must be 1..=128)"
         );
         Ok(c)
     }
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct State {
     ready: bool,
     last_success: Option<i64>,
     records: BTreeMap<TripInstance, Record>,
 }
 type Shared = Arc<RwLock<State>>;
+#[derive(Clone)]
 struct Api {
     http: reqwest::Client,
     base: reqwest::Url,
     spacing: Duration,
+    gate: Arc<Mutex<RateGate>>,
+}
+struct RateGate {
     next: Instant,
+    blocked_until: Instant,
 }
 impl Api {
-    async fn get<T: serde::de::DeserializeOwned>(&mut self, parts: &[&str]) -> Result<Option<T>> {
-        sleep_until(self.next).await;
-        self.next = Instant::now() + self.spacing;
+    // None means the request was deferred by global backoff, not attempted.
+    async fn get<T: serde::de::DeserializeOwned>(&self, parts: &[&str]) -> Option<Result<Option<T>>> {
+        loop {
+            let mut gate = self.gate.lock().await;
+            let now = Instant::now();
+            if now < gate.blocked_until {
+                return None;
+            }
+            if now >= gate.next {
+                gate.next = now + self.spacing;
+                break;
+            }
+            let next = gate.next;
+            drop(gate);
+            sleep_until(next).await;
+        }
+        Some(self.request(parts).await)
+    }
+
+    async fn request<T: serde::de::DeserializeOwned>(&self, parts: &[&str]) -> Result<Option<T>> {
         let mut url = self.base.clone();
         {
-            let mut path = url
-                .path_segments_mut()
+            let mut path = url.path_segments_mut()
                 .map_err(|_| anyhow::anyhow!("invalid API base"))?;
             path.pop_if_empty();
-            for p in parts {
-                path.push(p);
-            }
+            for p in parts { path.push(p); }
         }
-        let response = self
-            .http
-            .get(url)
-            .header("Accept", "application/json")
-            .send()
-            .await?;
+        let response = self.http.get(url).header("Accept", "application/json").send().await?;
         let status = response.status();
-        if status == reqwest::StatusCode::NO_CONTENT {
-            return Ok(None);
-        }
+        if status == reqwest::StatusCode::NO_CONTENT { return Ok(None); }
         if matches!(status.as_u16(), 429 | 403 | 503) {
-            let wait = response
-                .headers()
-                .get("retry-after")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(60)
-                .clamp(60, 3600);
-            self.next = Instant::now() + Duration::from_secs(wait);
+            let wait = response.headers().get("retry-after")
+                .and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(60).clamp(60, 3600);
+            let mut gate = self.gate.lock().await;
+            gate.blocked_until = gate.blocked_until.max(Instant::now() + Duration::from_secs(wait));
         }
         Ok(Some(response.error_for_status()?.json().await?))
     }
 }
-async fn load_static(c: &Config, http: &reqwest::Client) -> Result<Schedule> {
-    let bytes = if c.source.starts_with("http://") || c.source.starts_with("https://") {
-        http.get(&c.source)
-            .timeout(Duration::from_secs(180))
-            .send()
-            .await?
-            .error_for_status()?
-            .bytes()
-            .await?
-            .to_vec()
+
+async fn fetch_static(c: &Config, http: &reqwest::Client) -> Result<Vec<u8>> {
+    if c.source.starts_with("http://") || c.source.starts_with("https://") {
+        Ok(http.get(&c.source).timeout(Duration::from_secs(180)).send().await?
+            .error_for_status()?.bytes().await?.to_vec())
     } else {
-        tokio::fs::read(&c.source).await?
-    };
+        Ok(tokio::fs::read(&c.source).await?)
+    }
+}
+
+async fn parse_static(c: &Config, bytes: Vec<u8>, current: Option<&str>)
+    -> Result<(Option<Schedule>, String, Vec<u8>)> {
     let mapping = c.mapping.clone();
-    tokio::task::spawn_blocking(move || Schedule::load(bytes, mapping.as_deref())).await?
+    let current = current.map(str::to_owned);
+    tokio::task::spawn_blocking(move || {
+        let mapping_bytes = mapping.as_deref().map(std::fs::read).transpose()?.unwrap_or_default();
+        let identity = cache::fingerprint(&[&bytes, &mapping_bytes]);
+        let schedule = if current.as_deref() == Some(&identity) {
+            None
+        } else {
+            Some(Schedule::load(bytes.clone(), mapping.as_ref().map(|_| mapping_bytes.as_slice()))?)
+        };
+        Ok((schedule, identity, bytes))
+    }).await?
+}
+
+async fn load_static(c: &Config, http: &reqwest::Client) -> Result<Schedule> {
+    let (schedule, _, _) = parse_static(c, fetch_static(c, http).await?, None).await?;
+    schedule.context("missing static schedule")
 }
 fn active_record(r: &Record, now: i64, ttl: i64) -> bool {
     r.fetched >= now - ttl && r.end >= now - 3600
@@ -242,69 +271,101 @@ fn install(shared: &Shared, key: TripInstance, mut record: Record, ttl: i64) {
         state.records.remove(&key);
     }
 }
-fn scheduled_keys(schedule: &Schedule, now: i64) -> BTreeSet<TrainKey> {
-    let day = Utc::now().with_timezone(&Rome).date_naive();
-    let mut out = BTreeSet::new();
-    for d in [
-        day - ChronoDuration::days(1),
-        day,
-        day + ChronoDuration::days(1),
-    ] {
-        for t in &schedule.trips {
-            let (Some(first), Some(last)) = (t.stops.first(), t.stops.last()) else {
-                continue;
-            };
-            let (Some(start), Some(end)) = (first.dep.or(first.arr), last.arr.or(last.dep)) else {
-                continue;
-            };
-            if !first.station.is_empty()
-                && epoch(d, start) <= now + 1800
-                && epoch(d, end) >= now - 3600
-                && schedule.active(t, d)
-            {
-                out.insert(TrainKey {
-                    origin: first.station.clone(),
-                    number: t.number,
-                    day: d,
-                });
-            }
-        }
-    }
-    out
-}
 async fn poll(c: Config, shared: Shared, http: reqwest::Client) {
-    let mut api = Api {
-        http: http.clone(),
-        base: c.api.clone(),
-        spacing: c.request_spacing,
-        next: Instant::now(),
+    let api = Api {
+        http: http.clone(), base: c.api.clone(), spacing: c.request_spacing,
+        gate: Arc::new(Mutex::new(RateGate { next: Instant::now(), blocked_until: Instant::now() })),
     };
+    let disk = cache::Cache::new(&c.cache_dir, &c.source, c.mapping.as_deref(), c.api.as_str());
     let mut schedule: Option<Schedule> = None;
+    let mut identity: Option<String> = None;
+    let mut index: Option<ActiveIndex> = None;
     let mut refreshed = None;
-    let mut board_cursor = 0usize;
+    let mut board_polled = HashMap::<String, i64>::new();
     let mut seen = HashMap::<TrainKey, i64>::new();
     let mut polled = HashMap::<TrainKey, i64>::new();
+
+    // Restore the last validated static ZIP and only matching, unexpired records.
+    if let Ok(bytes) = tokio::fs::read(disk.static_path()).await {
+        match parse_static(&c, bytes, None).await {
+            Ok((Some(s), id, _)) => {
+                let disk_copy = disk.clone();
+                let id_copy = id.clone();
+                let ttl = c.ttl;
+                let restored = tokio::task::spawn_blocking(move ||
+                    disk_copy.restore(&id_copy, Utc::now().timestamp(), ttl)).await;
+                match restored {
+                    Ok(Ok(state)) => *shared.write().unwrap() = state,
+                    other => {
+                        eprintln!("ignoring unavailable/incompatible realtime checkpoint: {}", match other {
+                            Ok(Err(e)) => e.to_string(), Err(e) => e.to_string(), _ => unreachable!(),
+                        });
+                        shared.write().unwrap().ready = true;
+                    }
+                }
+                eprintln!("restored {} static train trips from disk", s.trips.len());
+                schedule = Some(s);
+                identity = Some(id);
+                // Poll immediately; refresh in the background if the cached ZIP is old.
+                if let Ok(meta) = tokio::fs::metadata(disk.static_path()).await {
+                    if let Ok(age) = meta.modified().and_then(|t| t.elapsed().map_err(std::io::Error::other)) {
+                        if age < Duration::from_secs(c.refresh) {
+                            refreshed = Instant::now().checked_sub(age);
+                        }
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("ignoring invalid static disk cache: {e:#}"),
+        }
+    }
+    let mut refresh_task: Option<tokio::task::JoinHandle<Result<(Option<Schedule>, String, Vec<u8>)>>> = None;
     loop {
         let cycle = Instant::now();
-        if refreshed.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(c.refresh)) {
+        // Refresh in the background when a usable schedule already exists, so
+        // an upstream static download never stalls realtime polling.
+        if refresh_task.is_none() && refreshed.is_none_or(|t: Instant| t.elapsed() >= Duration::from_secs(c.refresh)) {
             refreshed = Some(Instant::now());
-            match load_static(&c, &http).await {
-                Ok(s) => {
-                    eprintln!("loaded {} static train trips", s.trips.len());
-                    let mut state = shared.write().unwrap();
-                    // Old records may refer to changed canonical stop sequences.
-                    state.records.clear();
-                    state.ready = true;
-                    state.last_success = None;
-                    drop(state);
-                    schedule = Some(s);
-                    polled.clear();
-                    seen.clear();
-                }
-                Err(e) => {
-                    eprintln!("static GTFS load failed: {e:#}");
-                    if schedule.is_none() {
-                        refreshed = None;
+            let (config, client, old) = (c.clone(), http.clone(), identity.clone());
+            refresh_task = Some(tokio::spawn(async move {
+                let bytes = fetch_static(&config, &client).await?;
+                parse_static(&config, bytes, old.as_deref()).await
+            }));
+        }
+        if refresh_task.as_ref().is_some_and(|task| task.is_finished()) || schedule.is_none() {
+            if let Some(task) = refresh_task.take() {
+                match task.await {
+                    Ok(Ok((replacement, id, bytes))) => {
+                        let changed = replacement.is_some();
+                        if let Some(s) = replacement {
+                            eprintln!("loaded {} static train trips", s.trips.len());
+                            *shared.write().unwrap() = State { ready: true, ..Default::default() };
+                            schedule = Some(s);
+                            identity = Some(id);
+                            index = None;
+                            polled.clear();
+                            seen.clear();
+                            board_polled.clear();
+                        }
+                        // Only publish a ZIP after validating its schedule.
+                        let path = disk.static_path();
+                        match tokio::task::spawn_blocking(move || {
+                            if !changed && std::fs::File::open(&path).and_then(|f| f.set_modified(std::time::SystemTime::now())).is_ok() {
+                                Ok(())
+                            } else { cache::atomic_write(&path, &bytes) }
+                        }).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(e)) => eprintln!("static cache write failed: {e:#}"),
+                            Err(e) => eprintln!("static cache task failed: {e}"),
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        eprintln!("static GTFS load failed: {e:#}");
+                        if schedule.is_none() { refreshed = None; }
+                    }
+                    Err(e) => {
+                        eprintln!("static refresh task failed: {e}");
+                        if schedule.is_none() { refreshed = None; }
                     }
                 }
             }
@@ -312,110 +373,119 @@ async fn poll(c: Config, shared: Shared, http: reqwest::Client) {
         if let Some(s) = &schedule {
             let now = Utc::now().timestamp();
             let day = Utc::now().with_timezone(&Rome).date_naive();
-            let stations = if c.stations.is_empty() {
-                s.active_origins(day, now, 3600)
-            } else {
-                c.stations.clone()
-            };
+            if index.as_ref().is_none_or(|i| i.day != day) {
+                index = Some(ActiveIndex::build(s, day));
+            }
+            let active = index.as_ref().unwrap();
+            let mut stations: Vec<String> = if c.stations.is_empty() {
+                active.stations(now).into_iter().collect()
+            } else { c.stations.clone() };
+            stations.sort_unstable();
+            stations.dedup();
+            board_polled.retain(|_, t| *t >= now - 86400);
+            stations.sort_by_key(|s| (board_polled.get(s).copied().unwrap_or(0), s.clone()));
+            let station_count = stations.len();
             let mut successes = 0;
             let mut matches = 0;
-            let stamp = Utc::now()
-                .with_timezone(&Rome)
-                .format("%a %b %d %Y %H:%M:%S GMT%z")
-                .to_string();
-            for _ in 0..c.board_budget.min(stations.len()) {
-                let station = &stations[board_cursor % stations.len()];
-                board_cursor = board_cursor.wrapping_add(1);
-                for arrivals in [false, true] {
-                    let endpoint = if arrivals { "arrivi" } else { "partenze" };
-                    match api.get::<Vec<Train>>(&[endpoint, station, &stamp]).await {
-                        Ok(Some(rows)) => {
-                            successes += 1;
-                            for row in rows {
-                                let Some(key) = row.key() else { continue };
-                                if (key.day - day).num_days().abs() > 1 {
-                                    continue;
-                                }
-                                seen.insert(key.clone(), Utc::now().timestamp());
-                                if let Some((trip, stop)) =
-                                    viaggia::match_board(s, &key, station, &row, arrivals)
-                                {
-                                    matches += 1;
-                                    let record = viaggia::from_board(
-                                        trip,
-                                        stop,
-                                        &key,
-                                        &row,
-                                        arrivals,
-                                        Utc::now().timestamp(),
-                                    );
-                                    install(&shared, viaggia::instance(trip, &key), record, c.ttl);
-                                }
+            let stamp = Utc::now().with_timezone(&Rome)
+                .format("%a %b %d %Y %H:%M:%S GMT%z").to_string();
+            let mut boards = stations.into_iter().take(c.board_budget)
+                .flat_map(|s| [(s.clone(), false), (s, true)]);
+            let mut tasks = JoinSet::new();
+            // Refill a bounded worker pool as each request finishes; no batch
+            // head-of-line blocking. Both phases share one global rate gate.
+            loop {
+                while tasks.len() < c.concurrency {
+                    let Some((station, arrivals)) = boards.next() else { break };
+                    let (api, stamp) = (api.clone(), stamp.clone());
+                    tasks.spawn(async move {
+                        let endpoint = if arrivals { "arrivi" } else { "partenze" };
+                        let response = api.get::<Vec<Train>>(&[endpoint, &station, &stamp]).await;
+                        (station, arrivals, response)
+                    });
+                }
+                let Some(result) = tasks.join_next().await else { break };
+                let Ok((station, arrivals, Some(response))) = result else { continue };
+                board_polled.insert(station.clone(), Utc::now().timestamp());
+                match response {
+                    Ok(Some(rows)) => {
+                        successes += 1;
+                        shared.write().unwrap().last_success = Some(Utc::now().timestamp());
+                        for row in rows {
+                            let Some(key) = row.key() else { continue };
+                            if !(-3..=1).contains(&(key.day - day).num_days()) { continue; }
+                            seen.insert(key.clone(), Utc::now().timestamp());
+                            if let Some((trip, stop)) = viaggia::match_board(s, &key, &station, &row, arrivals) {
+                                matches += 1;
+                                let record = viaggia::from_board(trip, stop, &key, &row, arrivals, Utc::now().timestamp());
+                                install(&shared, viaggia::instance(trip, &key), record, c.ttl);
                             }
                         }
-                        Ok(None) => {}
-                        Err(e) => eprintln!("board {endpoint}/{station}: {e}"),
                     }
-                    if api.next > Instant::now() + c.request_spacing {
-                        break;
-                    }
-                }
-                if api.next > Instant::now() + c.request_spacing {
-                    break;
+                    Ok(None) => {}
+                    Err(e) => eprintln!("board {station} arrivals={arrivals}: {e}"),
                 }
             }
-            // Directly query scheduled services as well as trains discovered on boards.
-            // Oldest-attempt-first fairness prevents a large timetable starving trains
-            // later in the sorted station/number order.
             let now = Utc::now().timestamp();
             seen.retain(|_, v| *v >= now - 3600);
-            let mut keys = scheduled_keys(s, now);
+            let mut keys = active.train_keys(now);
             keys.extend(seen.keys().cloned());
             polled.retain(|k, _| keys.contains(k));
+            let candidate_count = keys.len();
             let mut jobs: Vec<_> = keys.into_iter().collect();
             jobs.sort_by_key(|k| (polled.get(k).copied().unwrap_or(0), k.clone()));
-            for key in jobs.into_iter().take(c.detail_budget) {
-                if api.next > Instant::now() + c.request_spacing {
-                    break;
+            let mut jobs = jobs.into_iter().take(c.detail_budget);
+            let mut tasks = JoinSet::new();
+            loop {
+                while tasks.len() < c.concurrency {
+                    let Some(key) = jobs.next() else { break };
+                    let api = api.clone();
+                    tasks.spawn(async move {
+                        let result = api.get::<Train>(&[
+                            "andamentoTreno", &key.origin, &key.number.to_string(),
+                            &midnight_ms(key.day).to_string(),
+                        ]).await;
+                        (key, result)
+                    });
                 }
+                let Some(result) = tasks.join_next().await else { break };
+                let Ok((key, Some(response))) = result else { continue };
                 polled.insert(key.clone(), Utc::now().timestamp());
-                match api
-                    .get::<Train>(&[
-                        "andamentoTreno",
-                        &key.origin,
-                        &key.number.to_string(),
-                        &midnight_ms(key.day).to_string(),
-                    ])
-                    .await
-                {
+                match response {
                     Ok(Some(row)) => {
                         successes += 1;
+                        shared.write().unwrap().last_success = Some(Utc::now().timestamp());
                         if row.accepts_key(&key) {
                             if let Some(trip) = viaggia::match_detail(s, &key, &row) {
                                 matches += 1;
-                                let r =
-                                    viaggia::from_detail(trip, &key, &row, Utc::now().timestamp());
-                                install(&shared, viaggia::instance(trip, &key), r, c.ttl);
+                                let record = viaggia::from_detail(trip, &key, &row, Utc::now().timestamp());
+                                install(&shared, viaggia::instance(trip, &key), record, c.ttl);
                             }
                         }
                     }
-                    Ok(None) => {} // unavailable, preserve any board fallback until TTL
+                    Ok(None) => {}
                     Err(e) => eprintln!("detail {key:?}: {e}"),
                 }
             }
-            let mut state = shared.write().unwrap();
             let now = Utc::now().timestamp();
-            if successes > 0 {
-                state.last_success = Some(now);
+            let snapshot = {
+                let mut state = shared.write().unwrap();
+                state.records.retain(|_, r| active_record(r, now, c.ttl));
+                eprintln!("poll: {successes} responses, {matches} matched, {} cached, {candidate_count} eligible trains, {station_count} eligible stations, {:.1}s elapsed",
+                    state.records.len(), cycle.elapsed().as_secs_f64());
+                state.clone()
+            };
+            if let Some(id) = identity.clone() {
+                let disk = disk.clone();
+                let ttl = c.ttl;
+                match tokio::task::spawn_blocking(move || disk.save(id, snapshot, now, ttl)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => eprintln!("realtime checkpoint failed: {e:#}"),
+                    Err(e) => eprintln!("realtime checkpoint task failed: {e}"),
+                }
             }
-            state.records.retain(|_, r| active_record(r, now, c.ttl));
-            eprintln!(
-                "poll: {successes} responses, {matches} matched, {} cached",
-                state.records.len()
-            );
         }
         sleep_until(cycle + Duration::from_secs(c.interval)).await;
-        // Even when a cycle overruns its target, yield before starting another.
         sleep(Duration::from_millis(10)).await;
     }
 }
@@ -574,9 +644,58 @@ async fn main() -> Result<()> {
 }
 
 #[cfg(test)]
+mod polling_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[tokio::test]
+    async fn concurrent_requests_share_rate_gate_and_backoff() {
+        let active = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let slow = {
+            let (active, peak) = (active.clone(), peak.clone());
+            warp::path("slow").and_then(move || {
+                let (active, peak) = (active.clone(), peak.clone());
+                async move {
+                    let n = active.fetch_add(1, Ordering::SeqCst) + 1;
+                    peak.fetch_max(n, Ordering::SeqCst);
+                    sleep(Duration::from_millis(150)).await;
+                    active.fetch_sub(1, Ordering::SeqCst);
+                    Ok::<_, std::convert::Infallible>(warp::reply::json(&true))
+                }
+            })
+        };
+        let limited = warp::path("limited").map(|| warp::reply::with_status(
+            "limited", StatusCode::TOO_MANY_REQUESTS));
+        let (addr, server) = warp::serve(slow.or(limited)).bind_ephemeral(([127, 0, 0, 1], 0));
+        let server = tokio::spawn(server);
+        let api = Api {
+            http: reqwest::Client::new(), base: format!("http://{addr}/").parse().unwrap(),
+            spacing: Duration::from_millis(20),
+            gate: Arc::new(Mutex::new(RateGate {
+                next: Instant::now(), blocked_until: Instant::now(),
+            })),
+        };
+        let mut tasks = JoinSet::new();
+        for _ in 0..3 {
+            let api = api.clone();
+            tasks.spawn(async move { api.get::<bool>(&["slow"]).await });
+        }
+        while let Some(result) = tasks.join_next().await {
+            assert!(matches!(result.unwrap(), Some(Ok(Some(true)))));
+        }
+        assert!(peak.load(Ordering::SeqCst) > 1);
+        assert!(matches!(api.get::<bool>(&["limited"]).await, Some(Err(_))));
+        assert!(api.clone().get::<bool>(&["slow"]).await.is_none());
+        server.abort();
+    }
+}
+
+#[cfg(test)]
 mod platform_tests {
     use super::*;
     use chrono::NaiveDate;
+    use schedule::epoch;
     use serde_json::{Value, json};
 
     const TTL: i64 = 900;
